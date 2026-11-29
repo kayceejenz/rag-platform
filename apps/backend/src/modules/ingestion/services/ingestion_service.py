@@ -68,12 +68,20 @@ class IngestSource:
     def execute_indexing(self, source_version_id: UUID) -> int:
         if self._embedder is None:
             raise ValueError("An embedding provider is required for index building")
-        texts = self._chunks.texts_for_source(source_version_id)
-        embeddings = self._embedder.embed(texts)
-        if len(embeddings) != len(texts):
-            raise ValueError("Embedding provider returned the wrong number of vectors")
-        self._chunks.replace_embeddings(source_version_id, embeddings)
-        return len(texts)
+
+        def batches():
+            for rows in self._chunks.chunk_batches(source_version_id):
+                embeddings = self._embedder.embed([row["content"] for row in rows])
+                if len(embeddings) != len(rows):
+                    raise ValueError(
+                        "Embedding provider returned the wrong number of vectors"
+                    )
+                yield [
+                    (row["id"], vector)
+                    for row, vector in zip(rows, embeddings, strict=True)
+                ]
+
+        return self._chunks.replace_embedding_batches(source_version_id, batches())
 
     def _persist_asset(
         self, source_id: UUID, element: DocumentElement
