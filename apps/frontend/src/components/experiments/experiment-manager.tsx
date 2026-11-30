@@ -71,6 +71,8 @@ export type ExperimentRunDetail = {
 	run: { status: string; error_message: string | null };
 	variants: Array<{
 		id: string;
+		run_id: string;
+		case_count: number;
 		name: string;
 		status: string;
 		aggregate_metrics: Record<string, number>;
@@ -1145,6 +1147,7 @@ export function ExperimentManager({
 						{activeTab === 'results' &&
 							(runDetail ? (
 								<RunResults
+									apiBase={`/api/projects/${project.id}/experiments/${detail.experiment.id}/runs`}
 									detail={
 										runDetail
 									}

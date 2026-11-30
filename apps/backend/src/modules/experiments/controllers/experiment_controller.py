@@ -2,7 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from api.dependencies import current_user, experiment_service
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from modules.auth.models.auth_user_model import AuthenticatedUser
 from modules.experiments.contracts.create_experiment_request import (
     CreateExperimentRequest,
@@ -145,8 +145,21 @@ def run_detail(
     run_id: UUID,
     user: Annotated[AuthenticatedUser, Depends(current_user)],
     service=experiment_dependency,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
+    variant_run_id: UUID | None = None,
+    case_id: UUID | None = None,
 ):
     try:
-        return service.run_detail(project_id, user.id, experiment_id, run_id)
+        return service.run_detail(
+            project_id,
+            user.id,
+            experiment_id,
+            run_id,
+            offset=offset,
+            limit=limit,
+            variant_run_id=variant_run_id,
+            case_id=case_id,
+        )
     except (PermissionError, LookupError) as error:
         raise translate(error) from None

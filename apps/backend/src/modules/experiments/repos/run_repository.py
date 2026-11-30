@@ -77,7 +77,9 @@ class ExperimentRunRepository:
                 (project_id, limit),
             ).fetchall()
 
-    def run_detail(self, project_id, run_id):
+    def run_detail(
+        self, project_id, run_id, offset=0, limit=25, variant_run_id=None, case_id=None
+    ):
         with db_connection(self.url, row_factory=dict_row) as db:
             run = db.execute(
                 "select * from ragapp.experiment_runs where id=%s and project_id=%s",
@@ -86,12 +88,29 @@ class ExperimentRunRepository:
             if not run:
                 return None
             variants = db.execute(
-                "select vr.*,v.name,v.configuration_hash from ragapp.experiment_variant_runs vr join ragapp.experiment_variants v on v.id=vr.variant_id where vr.run_id=%s order by v.created_at",
+                "select vr.*,v.name,v.configuration_hash,"
+                "(select count(*) from ragapp.experiment_case_results c where c.variant_run_id=vr.id) case_count "
+                "from ragapp.experiment_variant_runs vr join ragapp.experiment_variants v on v.id=vr.variant_id where vr.run_id=%s order by v.created_at",
                 (run_id,),
             ).fetchall()
+            if case_id is not None:
+                case = db.execute(
+                    "select c.* from ragapp.experiment_case_results c "
+                    "join ragapp.experiment_variant_runs vr on vr.id=c.variant_run_id "
+                    "where vr.run_id=%s and c.id=%s",
+                    (run_id, case_id),
+                ).fetchone()
+                return {"run": run, "case": case}
             cases = db.execute(
-                "select c.* from ragapp.experiment_case_results c join ragapp.experiment_variant_runs vr on vr.id=c.variant_run_id where vr.run_id=%s order by vr.id,c.position",
-                (run_id,),
+                "select c.id,c.variant_run_id,c.position,c.question,c.error_message,"
+                "null::text generated_answer,"
+                "(select jsonb_object_agg(key,case when jsonb_typeof(value)='object' "
+                "then jsonb_build_object('score',value->'score') else value end) "
+                "from jsonb_each(c.metrics)) metrics "
+                "from ragapp.experiment_case_results c join ragapp.experiment_variant_runs vr on vr.id=c.variant_run_id "
+                "where vr.run_id=%s and (%s::uuid is null or vr.id=%s) "
+                "order by vr.id,c.position,c.id limit %s offset %s",
+                (run_id, variant_run_id, variant_run_id, limit, offset),
             ).fetchall()
             return {"run": run, "variants": variants, "cases": cases}
 
@@ -189,6 +208,18 @@ class ExperimentRunRepository:
                 (variant_run_id,),
             )
             return await cursor.fetchall()
+
+    async def iter_completed_cases(self, variant_run_id):
+        async with async_db_connection(self.url, row_factory=dict_row) as db:
+            async with db.cursor(name="completed_cases") as cursor:
+                await cursor.execute(
+                    "select case_id,metrics from ragapp.experiment_case_results "
+                    "where variant_run_id=%s and error_message is null",
+                    (variant_run_id,),
+                )
+                while rows := await cursor.fetchmany(100):
+                    for row in rows:
+                        yield row
 
     async def save_case(
         self, variant_run_id, case, position, context, answer, metrics, error=None

@@ -3,13 +3,29 @@ import inspect
 import json
 import socket
 import time
-from statistics import mean
 
 from integrations.embeddings import GeminiEmbedder
 from integrations.gemini_chat import GeminiChatModel
 from integrations.rate_limit import AsyncRateLimiter
 from integrations.retrieval_store import PgVectorKnowledgeSearch, QueryEmbeddingCache
 from modules.experiments.repos.run_repository import ExperimentRunRepository
+
+
+async def bounded_workers(items, concurrency, operation):
+    """Consume a shared iterator with a fixed number of tasks."""
+    iterator = iter(items)
+
+    async def worker():
+        for item in iterator:
+            await operation(item)
+
+    tasks = [asyncio.create_task(worker()) for _ in range(max(1, concurrency))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def render(template, values):
@@ -127,11 +143,20 @@ async def run_once(config):
                     evaluator_semaphore,
                 )
 
-        variant_results = await asyncio.gather(
-            *(execute_variant(variant) for variant in variants),
-            return_exceptions=True,
+        errors = []
+
+        async def process_variant(variant):
+            try:
+                result = await execute_variant(variant)
+                if result and len(errors) < 4:
+                    errors.append(str(result)[:500])
+            except Exception as error:
+                if len(errors) < 4:
+                    errors.append(str(error)[:500])
+
+        await bounded_workers(
+            variants, config.experiment_variant_concurrency, process_variant
         )
-        errors = [str(result) for result in variant_results if result]
         await repo.finish(run["id"], "; ".join(errors)[:2000] if errors else None)
     except (KeyError, TypeError, ValueError, RuntimeError) as error:
         await repo.finish(run["id"], str(error)[:2000])
@@ -192,9 +217,22 @@ async def _run_variant(
             max_output_tokens=generation["max_output_tokens"],
         )
 
-        completed = await repo.completed_cases(variant["variant_run_id"])
-        completed_ids = {str(row["case_id"]) for row in completed}
-        all_metrics = [row["metrics"] for row in completed]
+        completed_ids = set()
+        totals = {}
+        counts = {}
+
+        def accumulate(metrics):
+            for metric in run["metrics"]:
+                value = metrics.get(metric)
+                if isinstance(value, dict):
+                    value = value.get("score")
+                if value is not None:
+                    totals[metric] = totals.get(metric, 0) + value
+                    counts[metric] = counts.get(metric, 0) + 1
+
+        async for row in repo.iter_completed_cases(variant["variant_run_id"]):
+            completed_ids.add(str(row["case_id"]))
+            accumulate(row["metrics"])
 
         async def execute_case(position, case):
             if str(case["case_id"]) in completed_ids:
@@ -213,29 +251,21 @@ async def _run_variant(
                     evaluator_semaphore,
                 )
 
-        results = await asyncio.gather(
-            *(
-                execute_case(position, case)
-                for position, case in enumerate(run["content"])
-            ),
-            return_exceptions=True,
-        )
         errors = []
-        for result in results:
-            if isinstance(result, Exception):
-                errors.append(str(result)[:500])
-            elif result is not None:
-                all_metrics.append(result)
 
-        aggregate = {}
-        for metric in run["metrics"]:
-            values = [
-                m[metric]["score"] if isinstance(m.get(metric), dict) else m.get(metric)
-                for m in all_metrics
-                if m.get(metric) is not None
-            ]
-            if values:
-                aggregate[metric] = mean(values)
+        async def process(item):
+            try:
+                result = await execute_case(*item)
+                if result is not None:
+                    accumulate(result)
+            except Exception as error:
+                if len(errors) < 4:
+                    errors.append(str(error)[:500])
+
+        await bounded_workers(
+            enumerate(run["content"]), config.experiment_case_concurrency, process
+        )
+        aggregate = {metric: total / counts[metric] for metric, total in totals.items()}
         error = "; ".join(errors)[:2000] if errors else None
         await repo.finish_variant(variant["variant_run_id"], aggregate, error)
         return error

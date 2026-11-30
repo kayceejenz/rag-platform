@@ -11,7 +11,7 @@ type P = {
 	}>;
 };
 
-export async function GET(_: Request, { params }: P) {
+export async function GET(request: Request, { params }: P) {
 	const u = await getAuthUser();
 	if (!u)
 		return NextResponse.json(
@@ -20,10 +20,16 @@ export async function GET(_: Request, { params }: P) {
 		);
 	try {
 		const { projectId, experimentId, runId } = await params;
+		const query = new URLSearchParams();
+		const supplied = new URL(request.url).searchParams;
+		for (const key of ['offset', 'limit', 'variant_run_id', 'case_id']) {
+			const value = supplied.get(key);
+			if (value !== null) query.set(key, value);
+		}
 		return proxyResponse(
 			await backendFetch(
 				u.accessToken,
-				`/projects/${projectId}/experiments/${experimentId}/runs/${runId}`,
+				`/projects/${projectId}/experiments/${experimentId}/runs/${runId}?${query}`,
 			),
 		);
 	} catch (e) {

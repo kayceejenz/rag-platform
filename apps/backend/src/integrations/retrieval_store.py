@@ -15,9 +15,11 @@ from modules.chats.models.retrieval_model import RetrievedChunk
 class QueryEmbeddingCache:
     """Run-scoped, model-aware cache with single-flight embedding generation."""
 
-    def __init__(self) -> None:
-        self._values: dict[tuple[str, str, int, str], list[float]] = {}
-        self._locks: dict[tuple[str, str, int, str], asyncio.Lock] = {}
+    def __init__(self, max_size: int = 512) -> None:
+        self.max_size = max(1, max_size)
+        self._values = OrderedDict()
+        # Fixed lock stripes bound bookkeeping, including failed requests.
+        self._locks = [asyncio.Lock() for _ in range(64)]
 
     async def get_or_create(
         self,
@@ -26,15 +28,17 @@ class QueryEmbeddingCache:
     ) -> tuple[list[float], bool]:
         cached = self._values.get(key)
         if cached is not None:
+            self._values.move_to_end(key)
             return cached, True
-        lock = self._locks.setdefault(key, asyncio.Lock())
+        lock = self._locks[hash(key) % len(self._locks)]
         async with lock:
             cached = self._values.get(key)
             if cached is not None:
                 return cached, True
             value = await factory()
             self._values[key] = value
-            self._locks.pop(key, None)
+            while len(self._values) > self.max_size:
+                self._values.popitem(last=False)
             return value, False
 
 
@@ -71,7 +75,11 @@ class PgVectorKnowledgeSearch:
         self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
 
     async def search(
-        self, knowledge_base_id, query: str, limit: int = 8, telemetry: dict | None = None
+        self,
+        knowledge_base_id,
+        query: str,
+        limit: int = 8,
+        telemetry: dict | None = None,
     ) -> list[RetrievedChunk]:
         embedding_started = time.perf_counter()
         vector = await self._query_vector(query, telemetry)
@@ -150,7 +158,9 @@ class PgVectorKnowledgeSearch:
             "inner_product": "<#>",
         }.get(self.distance_metric)
         if operator is None:
-            raise ValueError(f"Unsupported vector distance metric: {self.distance_metric}")
+            raise ValueError(
+                f"Unsupported vector distance metric: {self.distance_metric}"
+            )
         if self.embedding_model_id is None:
             distance = f"ce.embedding {operator} %s::vector"
             return (
@@ -191,16 +201,18 @@ class PgVectorKnowledgeSearch:
     async def _expand_neighbors(db: AsyncConnection, seeds: list[dict]):
         if not seeds:
             return seeds
-        
+
         neighbor_threshold = 0.60
         expandable = [row for row in seeds if float(row["score"]) >= neighbor_threshold]
-        non_expandable = [row for row in seeds if float(row["score"]) < neighbor_threshold]
+        non_expandable = [
+            row for row in seeds if float(row["score"]) < neighbor_threshold
+        ]
         seed_ids = [row["chunk_id"] for row in expandable]
         seed_scores = {row["chunk_id"]: float(row["score"]) for row in expandable}
 
         if not seed_ids:
             return seeds
-        
+
         cur = await db.execute(
             "with seeds as (select * from unnest(%s::uuid[]) with ordinality "
             "as seed(chunk_id,seed_rank)), expanded as (select distinct on(c.id) "
@@ -225,7 +237,9 @@ class PgVectorKnowledgeSearch:
                 seen.add(row["chunk_id"])
         return rows
 
-    async def _query_vector(self, query: str, telemetry: dict | None = None) -> list[float]:
+    async def _query_vector(
+        self, query: str, telemetry: dict | None = None
+    ) -> list[float]:
         key = " ".join(query.lower().split())
         run_key = (self.provider, self.model_name, self.dimensions, key)
         if self.query_embedding_cache is not None:

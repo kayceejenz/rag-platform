@@ -5,7 +5,10 @@ from uuid import uuid4
 from integrations.rate_limit import AsyncRateLimiter
 from integrations.retrieval_store import PgVectorKnowledgeSearch, QueryEmbeddingCache
 from modules.chats.models.retrieval_model import RetrievedChunk
-from modules.experiments.services.experiment_runner import bounded_context
+from modules.experiments.services.experiment_runner import (
+    bounded_context,
+    bounded_workers,
+)
 
 
 class Embedder:
@@ -42,6 +45,25 @@ class ContextBudgetTests(unittest.TestCase):
 
 
 class QueryEmbeddingCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_evicts_and_failed_requests_do_not_grow_lock_storage(self):
+        cache = QueryEmbeddingCache(max_size=2)
+
+        async def value():
+            return [0.1]
+
+        async def fail():
+            raise RuntimeError("failed")
+
+        for i in range(10):
+            await cache.get_or_create(("gemini", "model", 1, str(i)), value)
+        self.assertEqual(len(cache._values), 2)
+        for i in range(100):
+            with self.assertRaises(RuntimeError):
+                await cache.get_or_create(
+                    ("gemini", "model", 1, "failed-" + str(i)), fail
+                )
+        self.assertEqual(len(cache._locks), 64)
+
     async def test_cache_is_shared_within_run_and_scoped_by_model_configuration(self):
         embedder = Embedder()
         cache = QueryEmbeddingCache()
@@ -80,6 +102,21 @@ class QueryEmbeddingCacheTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProviderRateLimiterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_case_scheduler_bounds_task_allocation(self):
+        baseline = len(asyncio.all_tasks())
+        peak = 0
+        processed = []
+
+        async def operation(item):
+            nonlocal peak
+            peak = max(peak, len(asyncio.all_tasks()) - baseline)
+            await asyncio.sleep(0)
+            processed.append(item)
+
+        await bounded_workers(range(1000), 3, operation)
+        self.assertEqual(peak, 3)
+        self.assertEqual(sorted(processed), list(range(1000)))
+
     async def test_provider_concurrency_is_bounded(self):
         limiter = AsyncRateLimiter(max_concurrency=2, requests_per_minute=100)
         active = 0

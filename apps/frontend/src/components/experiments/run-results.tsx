@@ -1,11 +1,13 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { formatNumber } from '@/lib/format';
 
 type ScoredMetric = { score: number | null; reason?: string };
 type VariantResult = {
 	id: string;
+	run_id: string;
+	case_count: number;
 	name: string;
 	status: string;
 	aggregate_metrics: Record<string, number>;
@@ -21,6 +23,7 @@ type CaseResult = {
 	error_message?: string | null;
 };
 type Props = {
+	apiBase: string;
 	detail: {
 		run: { status: string; error_message: string | null };
 		variants: VariantResult[];
@@ -104,6 +107,7 @@ const METRICS: Record<string, MetricDefinition> = {
 };
 
 export function RunResults({
+	apiBase,
 	detail,
 	metrics,
 	primaryMetric,
@@ -115,18 +119,52 @@ export function RunResults({
 	const selectedVariant =
 		detail.variants.find(item => item.id === chosenVariantId) ??
 		detail.variants[0];
-	const variantCases = detail.cases.filter(
-		item => item.variant_run_id === selectedVariant?.id,
-	);
+	const [page, setPage] = useState(0);
+	const [pageCases, setPageCases] = useState<CaseResult[]>([]);
+	const [caseDetail, setCaseDetail] = useState<CaseResult | null>(null);
+	const [loadError, setLoadError] = useState('');
+	const variantCases = pageCases.filter(item => item.variant_run_id === selectedVariant?.id);
+	const variantId = selectedVariant?.id;
+	const runId = selectedVariant?.run_id;
+	useEffect(() => {
+		if (!runId || !variantId) return;
+		const controller = new AbortController();
+		setPageCases([]);
+		setLoadError('');
+		void fetch(`${apiBase}/${runId}?variant_run_id=${variantId}&offset=${page * 25}&limit=25`, { signal: controller.signal })
+			.then(async response => {
+				if (!response.ok) throw new Error('Could not load cases.');
+				return response.json();
+			})
+			.then(body => { if (!controller.signal.aborted) setPageCases(body.cases); })
+			.catch(error => { if (!controller.signal.aborted) setLoadError(String(error)); });
+		return () => controller.abort();
+	}, [apiBase, runId, variantId, page]);
 	const [chosenCaseId, setChosenCaseId] = useState(
 		variantCases[0]?.id ?? '',
 	);
-	const selectedCase =
+	const selectedSummary =
 		variantCases.find(item => item.id === chosenCaseId) ??
 		variantCases[0];
+	const selectedId = selectedSummary?.id;
+	useEffect(() => {
+		setCaseDetail(null);
+		if (!runId || !selectedId) return;
+		const controller = new AbortController();
+		void fetch(`${apiBase}/${runId}?case_id=${selectedId}`, { signal: controller.signal })
+			.then(async response => {
+				if (!response.ok) throw new Error('Could not load case details.');
+				return response.json();
+			})
+			.then(body => { if (!controller.signal.aborted) setCaseDetail(body.case); })
+			.catch(error => { if (!controller.signal.aborted) setLoadError(String(error)); });
+		return () => controller.abort();
+	}, [apiBase, runId, selectedId]);
+	const selectedCase = caseDetail?.id === selectedId ? caseDetail : undefined;
+	const completedCount = detail.variants.reduce((total, variant) => total + variant.case_count, 0);
 	const expectedTotal =
 		expectedCases * Math.max(detail.variants.length, 1);
-	const failedCount = Math.max(expectedTotal - detail.cases.length, 0);
+	const failedCount = Math.max(expectedTotal - completedCount, 0);
 	const isComparison =
 		detail.run.status === 'comparison' ||
 		detail.variants.length > 1;
@@ -172,7 +210,7 @@ export function RunResults({
 				/>
 				<Summary
 					label='Cases completed'
-					value={`${detail.cases.length} / ${expectedTotal}`}
+					value={`${completedCount} / ${expectedTotal}`}
 					tone={
 						failedCount
 							? 'warning'
@@ -335,6 +373,12 @@ export function RunResults({
 			</section>
 
 			<section className='results-section case-explorer'>
+				{loadError && <p role='alert'>{loadError}</p>}
+				<div className='result-variant-tabs'>
+					<button type='button' disabled={page === 0} onClick={() => setPage(value => value - 1)}>Previous cases</button>
+					<span>Page {page + 1}</span>
+					<button type='button' disabled={(page + 1) * 25 >= (selectedVariant?.case_count ?? 0)} onClick={() => setPage(value => value + 1)}>Next cases</button>
+				</div>
 				<header>
 					<div>
 						<h4>Benchmark cases</h4>
@@ -369,6 +413,7 @@ export function RunResults({
 											: ''
 									}
 									onClick={() => {
+										setPage(0);
 										setChosenVariantId(
 											variant.id,
 										);
@@ -381,12 +426,7 @@ export function RunResults({
 									}
 									<span>
 										{
-											detail.cases.filter(
-												item =>
-													item.variant_run_id ===
-													variant.id,
-											)
-												.length
+											variant.case_count
 										}
 										/
 										{
