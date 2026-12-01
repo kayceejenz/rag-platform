@@ -13,7 +13,7 @@ const font = Outfit({
 });
 
 export const metadata: Metadata = {
-	title: 'RAG Experimentation Platform',
+	title: 'RAG Platform',
 	description: 'Build, evaluate, and deploy traceable RAG assistants.',
 };
 

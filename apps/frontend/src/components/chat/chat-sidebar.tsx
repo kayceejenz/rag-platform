@@ -59,7 +59,7 @@ export function ChatSidebar({
 						href='/'
 						aria-label='Projects'>
 						<strong className='editorial-brand-text'>
-							RAG Experimentation Platform
+							RAG Platform
 						</strong>
 					</SmoothLink>
 					<button
