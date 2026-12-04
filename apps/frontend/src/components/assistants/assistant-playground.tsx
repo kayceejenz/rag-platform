@@ -44,6 +44,8 @@ export function AssistantPlayground({ assistant }: { assistant: Assistant }) {
 	const endRef = useRef<HTMLDivElement>(null);
 	const abortRef = useRef<AbortController | null>(null);
 
+	useEffect(() => () => abortRef.current?.abort(), []);
+
 	useEffect(() => {
 		endRef.current?.scrollIntoView({ behavior: 'smooth' });
 	}, [messages, sending]);
@@ -99,8 +101,10 @@ export function AssistantPlayground({ assistant }: { assistant: Assistant }) {
 		setStreamingId(assistantId);
 		const controller = new AbortController();
 		abortRef.current = controller;
+		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
 			const id = await ensureConversation(question);
+			controller.signal.throwIfAborted();
 			const response = await fetch(
 				`/api/conversations/${id}/messages/stream`,
 				{
@@ -122,7 +126,7 @@ export function AssistantPlayground({ assistant }: { assistant: Assistant }) {
 				throw new Error(errorMessage(body));
 			}
 
-			const reader = response.body.getReader();
+			reader = response.body.getReader();
 			const decoder = new TextDecoder();
 			let buffer = '';
 			while (true) {
@@ -271,6 +275,10 @@ export function AssistantPlayground({ assistant }: { assistant: Assistant }) {
 				);
 			}
 		} finally {
+			if (reader) {
+				await reader.cancel().catch(() => undefined);
+				reader.releaseLock();
+			}
 			abortRef.current = null;
 			setStreamingId(null);
 			setSending(false);

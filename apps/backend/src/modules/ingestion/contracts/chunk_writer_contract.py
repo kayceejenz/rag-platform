@@ -5,6 +5,8 @@ from modules.ingestion.models.chunk_element_model import Chunk
 
 
 class ChunkWriter(Protocol):
+    def chunk_batches(self, source_version_id: UUID, batch_size: int = 100): ...
+    def replace_embedding_batches(self, source_version_id: UUID, batches) -> int: ...
     def replace_chunks(
         self,
         project_id: UUID,

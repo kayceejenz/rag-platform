@@ -32,9 +32,9 @@ export function AppShell({
 				<SmoothLink
 					href='/'
 					className='rail-brand'
-					aria-label='RAG Experimentation Platform'>
+					aria-label='RAG Platform'>
 					<span className='rail-brand-text'>
-						RAG Experimentation Platform
+						RAG Platform
 					</span>
 				</SmoothLink>
 				<details className='mobile-workspace-menu'>

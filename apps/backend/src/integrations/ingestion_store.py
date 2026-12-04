@@ -1,5 +1,7 @@
 import base64
+import json
 from io import BytesIO
+from tempfile import TemporaryFile
 
 import psycopg
 from integrations.database import db_connection
@@ -135,6 +137,92 @@ class ChunkRepository:
                     (row["id"], source_version_id, chunk.element_ids[0]),
                 )
 
+    def chunk_batches(self, source_version_id, batch_size=100):
+        if self.specification_id is None:
+            raise ValueError("A specification is required to read index chunks")
+        position = -1
+        while True:
+            with db_connection(self.database_url, row_factory=dict_row) as db:
+                rows = db.execute(
+                    "select id,position,content from ragapp.chunks "
+                    "where source_version_id=%s and specification_id=%s and position>%s "
+                    "order by position limit %s",
+                    (source_version_id, self.specification_id, position, batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            yield rows
+            position = rows[-1]["position"]
+
+    def replace_embedding_batches(self, source_version_id, batches):
+        """Stage bounded batches on disk; publish all vectors in one transaction.
+
+        No DB connection is held during provider calls. Failed staging leaves the
+        previous embeddings intact and the temporary file is always removed.
+        """
+        if self.specification_id is None:
+            raise ValueError("A specification is required to persist embeddings")
+        dimensions = None
+        count = 0
+        with TemporaryFile(mode="w+t") as staged:
+            for batch in batches:
+                for chunk_id, vector in batch:
+                    if dimensions is None:
+                        dimensions = len(vector)
+                    if not dimensions or len(vector) != dimensions:
+                        raise ValueError(
+                            "Embedding provider returned inconsistent vector dimensions"
+                        )
+                    staged.write(json.dumps([str(chunk_id), vector]) + "\n")
+                    count += 1
+            if dimensions is None:
+                return 0
+            # Resolve the shared model before the long vector-write transaction.
+            with db_connection(self.database_url) as db:
+                db.execute(
+                    "insert into ragapp.embedding_models(provider,model_name,dimensions) "
+                    "values(%s,%s,%s) on conflict(provider,model_name,dimensions) do nothing",
+                    (self.provider, self.model_name, dimensions),
+                )
+                model_id = db.execute(
+                    "select id from ragapp.embedding_models "
+                    "where provider=%s and model_name=%s and dimensions=%s",
+                    (self.provider, self.model_name, dimensions),
+                ).fetchone()[0]
+                db.execute(
+                    "update ragapp.embedding_models set is_active=true "
+                    "where id=%s and not is_active",
+                    (model_id,),
+                )
+            staged.seek(0)
+            with db_connection(self.database_url) as db:
+                db.execute(
+                    "delete from ragapp.chunk_embeddings where specification_id=%s "
+                    "and embedding_model_id=%s and chunk_id in "
+                    "(select id from ragapp.chunks where source_version_id=%s and specification_id=%s)",
+                    (
+                        self.specification_id,
+                        model_id,
+                        source_version_id,
+                        self.specification_id,
+                    ),
+                )
+                with db.cursor().copy(
+                    "COPY ragapp.chunk_embeddings "
+                    "(chunk_id,embedding_model_id,specification_id,embedding) FROM STDIN"
+                ) as copy:
+                    for line in staged:
+                        chunk_id, vector = json.loads(line)
+                        copy.write_row(
+                            (
+                                chunk_id,
+                                model_id,
+                                self.specification_id,
+                                "[" + ",".join(str(float(v)) for v in vector) + "]",
+                            )
+                        )
+            return count
+
     def texts_for_source(self, source_version_id) -> list[str]:
         if self.specification_id is None:
             raise ValueError("A specification is required to read index chunks")
@@ -149,44 +237,18 @@ class ChunkRepository:
             ]
 
     def replace_embeddings(self, source_version_id, embeddings) -> None:
-        if self.specification_id is None:
-            raise ValueError("A specification is required to persist index embeddings")
-        dimensions = len(embeddings[0]) if embeddings else None
-        if any(len(vector) != dimensions for vector in embeddings):
-            raise ValueError(
-                "Embedding provider returned inconsistent vector dimensions"
-            )
-        with db_connection(self.database_url, row_factory=dict_row) as db:
-            chunks = db.execute(
-                "select id from ragapp.chunks where source_version_id=%s "
-                "and specification_id=%s order by position",
-                (source_version_id, self.specification_id),
-            ).fetchall()
-            if len(chunks) != len(embeddings):
+        def batches():
+            offset = 0
+            for rows in self.chunk_batches(source_version_id):
+                vectors = embeddings[offset : offset + len(rows)]
+                if len(vectors) != len(rows):
+                    raise ValueError("Embedding count does not match the chunk dataset")
+                offset += len(rows)
+                yield [
+                    (row["id"], vector)
+                    for row, vector in zip(rows, vectors, strict=True)
+                ]
+            if offset != len(embeddings):
                 raise ValueError("Embedding count does not match the chunk dataset")
-            if not dimensions:
-                return
-            model_id = db.execute(
-                "insert into ragapp.embedding_models(provider,model_name,dimensions) "
-                "values(%s,%s,%s) on conflict(provider,model_name,dimensions) "
-                "do update set is_active=true returning id",
-                (self.provider, self.model_name, dimensions),
-            ).fetchone()["id"]
-            db.execute(
-                "delete from ragapp.chunk_embeddings where chunk_id in "
-                "(select id from ragapp.chunks where source_version_id=%s and specification_id=%s) "
-                "and embedding_model_id=%s",
-                (source_version_id, self.specification_id, model_id),
-            )
-            for chunk, vector in zip(chunks, embeddings, strict=True):
-                db.execute(
-                    "insert into ragapp.chunk_embeddings"
-                    "(chunk_id,embedding_model_id,specification_id,embedding) "
-                    "values(%s,%s,%s,%s::vector)",
-                    (
-                        chunk["id"],
-                        model_id,
-                        self.specification_id,
-                        "[" + ",".join(str(float(value)) for value in vector) + "]",
-                    ),
-                )
+
+        self.replace_embedding_batches(source_version_id, batches())

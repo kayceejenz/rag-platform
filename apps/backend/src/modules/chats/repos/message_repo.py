@@ -43,18 +43,40 @@ class MessageRepository:
                     ],
                 )
 
-    async def list_for_conversation(self, conversation_id) -> list[Message]:
+    async def recent_history(self, conversation_id, limit=10) -> list[Message]:
+        async with async_db_connection(self.database_url, row_factory=dict_row) as db:
+            cursor = await db.execute(
+                "select id,conversation_id,role,content,created_at from ragapp.messages "
+                "where conversation_id=%s and status='completed' "
+                "order by created_at desc,id desc limit %s",
+                (conversation_id, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            Message(
+                id=row["id"],
+                conversation_id=row["conversation_id"],
+                role=MessageRole(row["role"]),
+                content=row["content"],
+                created_at=row["created_at"],
+            )
+            for row in reversed(rows)
+        ]
+
+    async def list_for_conversation(
+        self, conversation_id, limit=50, offset=0
+    ) -> list[Message]:
         async with async_db_connection(self.database_url, row_factory=dict_row) as db:
             msg_cur = await db.execute(
                 "select * from ragapp.messages where conversation_id=%s and status='completed' "
-                "order by created_at,id",
-                (conversation_id,),
+                "order by created_at desc,id desc limit %s offset %s",
+                (conversation_id, limit, offset),
             )
             rows = await msg_cur.fetchall()
             cita_cur = await db.execute(
-                "select mc.* from ragapp.message_citations mc join ragapp.messages m "
-                "on m.id=mc.message_id where m.conversation_id=%s order by mc.citation_order",
-                (conversation_id,),
+                "select mc.* from ragapp.message_citations mc "
+                "where mc.message_id=any(%s::uuid[]) order by mc.citation_order",
+                ([row["id"] for row in rows],),
             )
             citations = await cita_cur.fetchall()
         by_message = {}
@@ -79,5 +101,5 @@ class MessageRepository:
                 citations=tuple(by_message.get(row["id"], [])),
                 created_at=row["created_at"],
             )
-            for row in rows
+            for row in reversed(rows)
         ]

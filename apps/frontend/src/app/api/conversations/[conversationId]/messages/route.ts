@@ -18,10 +18,18 @@ async function forward(
 		);
 	try {
 		const { conversationId } = await params;
+		const query = new URLSearchParams();
+		if (method === 'GET' && request) {
+			const supplied = new URL(request.url).searchParams;
+			for (const key of ['limit', 'offset']) {
+				const value = supplied.get(key);
+				if (value !== null) query.set(key, value);
+			}
+		}
 		return proxyResponse(
 			await backendFetch(
 				user.accessToken,
-				`/conversations/${conversationId}/messages`,
+				`/conversations/${conversationId}/messages?${query}`,
 				{
 					method,
 					headers:
@@ -31,7 +39,7 @@ async function forward(
 										'application/json',
 								}
 							: undefined,
-					body: request
+					body: request && method === 'POST'
 						? JSON.stringify(
 								await request.json(),
 							)
@@ -44,8 +52,8 @@ async function forward(
 	}
 }
 
-export async function GET(_request: Request, { params }: Params) {
-	return forward(null, params, 'GET');
+export async function GET(request: Request, { params }: Params) {
+	return forward(request, params, 'GET');
 }
 
 export async function POST(request: Request, { params }: Params) {

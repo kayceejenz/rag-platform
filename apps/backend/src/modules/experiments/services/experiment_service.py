@@ -109,9 +109,9 @@ class ExperimentService:
             variant_ids,
         )
 
-    def run_detail(self, project_id, user_id, experiment_id, run_id):
+    def run_detail(self, project_id, user_id, experiment_id, run_id, **pagination):
         self._authorise(project_id, user_id)
-        result = self.runs.run_detail(project_id, run_id)
+        result = self.runs.run_detail(project_id, run_id, **pagination)
         if not result or str(result["run"]["experiment_id"]) != str(experiment_id):
             raise LookupError("Experiment run not found")
         return result

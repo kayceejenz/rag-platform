@@ -53,7 +53,9 @@ class ChatService:
         self, assistant_id: UUID, user_id: UUID, title: str
     ) -> tuple[Chat, ProjectRole]:
         assistant, role = await self.assistants.get(assistant_id, user_id)
-        await self.projects.require_permission(assistant.project_id, user_id, "assistants")
+        await self.projects.require_permission(
+            assistant.project_id, user_id, "assistants"
+        )
         chat = await self.repository.create_for_assistant(
             assistant.id, assistant.project_id, user_id, title.strip()
         )
@@ -98,9 +100,13 @@ class ChatService:
         )
         await self.repository.delete(chat.id)
 
-    async def list_messages(self, chat_id: UUID, user_id: UUID) -> list[Message]:
+    async def list_messages(
+        self, chat_id: UUID, user_id: UUID, limit=50, offset=0
+    ) -> list[Message]:
         await self.get(chat_id, user_id)
-        return await self.messages.list_for_conversation(chat_id)
+        return await self.messages.list_for_conversation(
+            chat_id, limit=limit, offset=offset
+        )
 
     async def send_message(self, chat_id: UUID, user_id: UUID, content: str) -> Message:
         (
@@ -204,7 +210,7 @@ class ChatService:
                 chat.assistant_id, user_id
             )
             search, generator = self.runtime_factory.create(configuration)
-            history = await self.messages.list_for_conversation(chat.id)
+            history = await self.messages.recent_history(chat.id, limit=10)
             question = Message(
                 conversation_id=chat.id, role=MessageRole.USER, content=content.strip()
             )
@@ -240,7 +246,9 @@ class ChatService:
         )
 
     @classmethod
-    def _grounded_response(cls, answer: str, chunks) -> tuple[str, tuple[Citation, ...]]:
+    def _grounded_response(
+        cls, answer: str, chunks
+    ) -> tuple[str, tuple[Citation, ...]]:
         """Keep only cited chunks and make their visible numbering contiguous."""
         selected = []
         citation_numbers: dict[int, int] = {}

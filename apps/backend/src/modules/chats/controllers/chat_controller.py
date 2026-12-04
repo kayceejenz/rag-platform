@@ -4,7 +4,7 @@ from typing import Annotated
 from uuid import UUID
 
 from api.dependencies import chat_service, current_user
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from modules.auth.models.auth_user_model import AuthenticatedUser
 from modules.chats.dtos.chat_dto import (
@@ -166,9 +166,13 @@ async def list_messages(
     chat_id: UUID,
     user: Annotated[AuthenticatedUser, Depends(current_user)],
     service: Annotated[ChatService, Depends(chat_service)],
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
 ):
     try:
-        messages = await service.list_messages(chat_id, user.id)
+        messages = await service.list_messages(
+            chat_id, user.id, limit=limit, offset=offset
+        )
         return MessageListResponse(
             messages=[message_response(item) for item in messages]
         )
